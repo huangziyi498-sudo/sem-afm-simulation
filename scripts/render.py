@@ -68,34 +68,64 @@ def relief(z,raw,mask,n,height):
     if not np.isfinite(raw).all(): raise ValueError('Nonfinite SEM pixels')
     fg=grid(mask)>.5
     if min(fg.sum(),(~fg).sum())<20: raise ValueError('Need foreground and background')
-    signal=blur(grid(z),2.6)*fg
-    # Suppress large interfering objects using local gray residuals.
+    signal=blur(grid(z),2.6)
     a=grid(raw)
-    bg=(~fg).astype(float)
-    # Exclude foreground from the background trend near the boundary.
-    trend=blur(a*bg,5)/np.maximum(blur(bg,5),1e-12)
-    detail=a-trend
-    detail[fg]=0
-    detail=blur(detail,1.25)
-    detail-=np.median(detail[~fg])
-    scale=np.percentile(abs(detail[~fg]),90)
+    edge=np.vstack([np.argwhere(np.diff(fg,axis=k)) + np.eye(2)[k]*.5 for k in [0,1]])
+    dist=np.full(fg.shape,16.)
+    for y,x in edge:
+        i,j=int(y),int(x)
+        sy,sx=slice(max(i-15,0),i+16),slice(max(j-15,0),j+16)
+        dy,dx=np.ogrid[sy.start:min(sy.stop,n),sx.start:min(sx.stop,n)]
+        dist[sy,sx]=np.minimum(dist[sy,sx],np.hypot(dy-y,dx-x))
+    signed=blur(np.where(fg,dist,-dist),1.15)
+    t=np.clip((signed+5)/12,0,1)
+    w=t**3*(10-15*t+6*t*t)
+    bg=(signed<=-4).astype(float)
+    def mean(arr,r):
+        return blur(arr*bg,r)/np.maximum(blur(bg,r),1e-12)
+    detail=a-mean(a,5)
+    detail=mean(detail,1.25)*(1-w)+mean(detail,4)*w
+    # taper short-range estimator towards the boundary
+    f=np.clip((signed+9)/6,0,1)
+    f=f**3*(10-15*f+6*f*f)
+    detail=(1-f)*detail+f*mean(a-mean(a,5),4)
+    core=signed<=-5
+    detail-=np.median(detail[core])
+    scale=np.percentile(abs(detail[core]),90)
     base=.03*height*np.tanh(detail/(2*max(scale,1e-12)))
-    base-=np.median(base[~fg])
-    # Feather the inner edge without moving the mask.
-    weight=np.clip((blur(fg.astype(float),2.0)-.5)*2,0,1)
-    signal*=weight*weight*(3-2*weight)
-    base[fg]=0
-    return signal,base,fg
+    base-=np.median(base[core])
+    return signal*w,base*(1-w),~core
 
 
 def sample(a,points):
     x,y=(points*(len(a)-1)).T
-    i,j=np.minimum(x.astype(int),len(a)-2),np.minimum(y.astype(int),len(a)-2)
-    dx,dy=x-i,y-j
-    return (1-dy)*((1-dx)*a[j,i]+dx*a[j,i+1])+dy*((1-dx)*a[j+1,i]+dx*a[j+1,i+1])
+    def cubic(t):
+        u=t-np.floor(t)
+        return np.array([-.5*u*(1-u)**2,1-2.5*u**2+1.5*u**3,.5*u+2*u**2-1.5*u**3,-.5*u**2*(1-u)])
+    cx,cy=cubic(x),cubic(y)
+    return sum(cx[i]*cy[j]*a[np.clip(y.astype(int)+j-1,0,len(a)-1),np.clip(x.astype(int)+i-1,0,len(a)-1)] for i in range(4) for j in range(4))
 
 
-def auto_line(fg,z):
+def centered(fg, seed, half):
+    if not np.all((seed>=0)&(seed<=1)):
+        raise ValueError("Line outside field")
+    v=seed[1]-seed[0]
+    q=np.linspace(*seed,4097)
+    mask=fg.astype(float)
+    hit=np.flatnonzero(sample(mask,q)>.5)
+    if not len(hit) or hit[0]==0 or hit[-1]==len(q)-1 or np.any(np.diff(hit)>1):
+        raise ValueError("Select a single branch with background on both sides")
+    mid=q[hit[[0,-1]]].mean(axis=0)
+    line=mid+np.array([[-1],[1]])*v/np.linalg.norm(v)*half
+    if not np.all((line>=0)&(line<=1)):
+        raise ValueError("Centered window exceeds field. Select a wider ROI")
+    inside=sample(mask,np.linspace(*line,801))>.5
+    if inside[0] or inside[-1] or np.count_nonzero(np.diff(inside))!=2:
+        raise ValueError("Window must cross one branch and end on background")
+    return line
+
+
+def auto_line(fg,z,half):
     xy=np.argwhere(fg)[:,::-1]/(len(z)-1)
     center=xy.mean(axis=0)
     normal=np.linalg.eigh(np.cov(xy.T))[1][:,0]
@@ -112,7 +142,12 @@ def auto_line(fg,z):
         if margin<6 or np.diff(hit).max()>3: continue
         candidates.append((max(sample(z,pts))*(1-.15*abs(off)),pts[[a-margin,b+margin]]))
     if not candidates: raise ValueError('Specify --line manually across one branch')
-    return max(candidates,key=lambda v:v[0])[1]
+    for _,seed in sorted(candidates,key=lambda v:-v[0]):
+        try:
+            return centered(fg,seed,half)
+        except ValueError:
+            continue
+    raise ValueError("No valid centered window. Choose another branch or ROI")
 
 
 def main():
@@ -139,8 +174,11 @@ def main():
     out.mkdir(parents=True,exist_ok=True)
     n = 321
     z,base,fg = relief(z,raw,mask,n,a.height)
-    line = np.asarray(a.line).reshape(2,2) if a.line else auto_line(fg,z)
-    if not np.all((line>=0)&(line<=1)): p.error('Line outside field')
+    try:
+        line = (centered(fg,np.asarray(a.line).reshape(2,2),a.height/L)
+                if a.line else auto_line(fg,z,a.height/L))
+    except ValueError as exc:
+        p.error(str(exc))
     pts=np.linspace(*line,801)
     samples=sample(z,pts)
     if max(samples)<=0 or max(sample(fg.astype(float),line))>.1:
@@ -152,7 +190,7 @@ def main():
     R=limit(a.height)
     factor=1000 if R>=3000 else 1
     unit='μm' if factor==1000 else 'nm'
-    dist=np.linspace(0,np.linalg.norm(line[1]-line[0])*L,801)
+    dist=np.linspace(0,2*a.height,801)
     np.savetxt(out/'simulation-profile.csv',np.c_[dist,profile],delimiter=',',
                header='distance_nm,simulated_relative_height_nm',comments='')
     np.save(out/'simulation-height-nm.npy',z)
@@ -160,7 +198,7 @@ def main():
     meta = dict(model='SEM contrast simulation v2.1, not measured AFM',demo=a.demo,
                 source_sha256=digest(a.input), mask_sha256=digest(a.mask),
                 roi=a.roi, scale_px_nm=a.scale, bar_nm=a.bar, width_nm=L,
-                contrast_bounds=bounds, grid=n, sigma_grid=2.6, baseline_nm=float(np.median(z[~fg])), background_std_nm=float(z[~fg].std()), line_xy_fraction=line.tolist(), target_nm=a.height, profile_peak_nm=float(profile.max()), clipped_pixels=int((abs(z)>R).sum()),
+                window_nm=2*a.height, blend_cells=[-5,7], contrast_bounds=bounds, grid=n, sigma_grid=2.6, baseline_nm=float(np.median(z[~fg])), background_std_nm=float(z[~fg].std()), line_xy_fraction=line.tolist(), target_nm=a.height, profile_peak_nm=float(profile.max()), clipped_pixels=int((abs(z)>R).sum()),
                 color_limits_nm=[-R,R], height_range_nm=[float(z.min()),float(z.max())])
     (out/'model.json').write_text(json.dumps(meta,indent=2),encoding='utf8')
     h = (f'Gwyddion Simple Field 1.0\nXRes = {n}\nYRes = {n}\n'
