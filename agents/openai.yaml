@@ -1,4 +1,4 @@
 interface:
   display_name: "SEM 形貌模拟"
-  short_description: "从标定的电镜区域生成统一配色的二维与三维模拟形貌图"
-  default_prompt: "用 $sem-afm-simulation 将指定的 SEM 区域绘制为二维和三维模拟图，核对比例尺并导出 GSF。"
+  short_description: "按指定剖面峰值生成对称色轴的二维、三维模拟形貌和剖面"
+  default_prompt: "用 $sem-afm-simulation 核对电镜原图、选区和目标模拟高度，隔离主体并输出二维、三维、箭头取线与剖面图。"
